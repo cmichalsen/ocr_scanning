@@ -42,3 +42,118 @@ pub fn write_jsonl(records: &[PageRecord], path: &Path) -> std::io::Result<()> {
     // flush() ensures all buffered bytes reach the file; without it a write error could be lost.
     writer.flush()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn round_trip_two_records() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("out.jsonl");
+
+        let records = vec![
+            PageRecord {
+                file: "a.pdf".into(),
+                page: 1,
+                doc_id: "doc1".into(),
+                block: "triage".into(),
+                engine: Some("tesseract".into()),
+                seconds: 1.5,
+                error: Some("he said \"hi\"\nand left".into()),
+                bucket: Some("text".into()),
+            },
+            PageRecord {
+                file: "b.pdf".into(),
+                page: 2,
+                doc_id: "doc2".into(),
+                block: "triage".into(),
+                engine: None,
+                seconds: 0.0,
+                error: None,
+                bucket: None,
+            },
+        ];
+
+        write_jsonl(&records, &path).unwrap();
+
+        let content = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2);
+
+        let parsed: Vec<PageRecord> = lines
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+
+        assert_eq!(parsed, records);
+    }
+
+    #[test]
+    fn empty_list_writes_empty_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("empty.jsonl");
+
+        write_jsonl(&[], &path).unwrap();
+
+        assert!(path.exists());
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn missing_folder_returns_error() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("missing/out.jsonl");
+
+        let result = write_jsonl(&[], &path);
+        assert!(result.is_err());
+        assert!(!dir.path().join("missing").exists());
+    }
+
+    #[test]
+    fn overwrites_existing_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("out.jsonl");
+
+        let two = vec![
+            PageRecord {
+                file: "a.pdf".into(),
+                page: 1,
+                doc_id: "d1".into(),
+                block: "triage".into(),
+                engine: None,
+                seconds: 1.0,
+                error: None,
+                bucket: None,
+            },
+            PageRecord {
+                file: "b.pdf".into(),
+                page: 2,
+                doc_id: "d2".into(),
+                block: "triage".into(),
+                engine: None,
+                seconds: 2.0,
+                error: None,
+                bucket: None,
+            },
+        ];
+        write_jsonl(&two, &path).unwrap();
+
+        let one = vec![PageRecord {
+            file: "c.pdf".into(),
+            page: 3,
+            doc_id: "d3".into(),
+            block: "triage".into(),
+            engine: None,
+            seconds: 3.0,
+            error: None,
+            bucket: None,
+        }];
+        write_jsonl(&one, &path).unwrap();
+
+        let content = fs::read_to_string(&path).unwrap();
+        assert_eq!(content.lines().count(), 1);
+    }
+}
