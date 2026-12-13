@@ -1,10 +1,11 @@
 //! pdf-triage sorts PDF pages into buckets before OCR.
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::io::{BufWriter, ErrorKind, Write};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use walkdir::WalkDir;
 
 /// One row of the JSONL output: everything known about a single page.
 // derive auto-generates debug printing, cloning, equality, and serde JSON support.
@@ -45,6 +46,44 @@ pub fn write_jsonl(records: &[PageRecord], path: &Path) -> std::io::Result<()> {
     }
     // flush() pushes buffered bytes to the OS file; without it a write error could be lost.
     writer.flush()
+}
+
+/// Lists every PDF file in `folder` and all its subfolders, sorted by path.
+/// A file counts as a PDF when its extension is `pdf` in any letter case.
+/// Returns an error if `folder` does not exist, is not a folder, or cannot be read.
+pub fn list_pdfs(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
+    // ? returns early on Err; a missing folder gives kind NotFound here.
+    let metadata = std::fs::metadata(folder)?;
+    if !metadata.is_dir() {
+        // walkdir would otherwise treat a single file as the whole "tree".
+        return Err(std::io::Error::new(
+            ErrorKind::NotADirectory,
+            format!("not a folder: {}", folder.display()),
+        ));
+    }
+    let mut pdfs = Vec::new();
+    for entry in WalkDir::new(folder) {
+        // walkdir yields a Result per entry; ? converts walkdir::Error into io::Error.
+        // Any read error (e.g. a subfolder you cannot read) stops the walk and is returned as Err.
+        let entry = entry?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        // extension() is None for "readme" or ".pdf"; to_str() is None for non-Unicode;
+        // is_some_and is false for None.
+        if entry
+            .path()
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        {
+            // into_path gives up the entry and hands back its owned PathBuf without copying.
+            pdfs.push(entry.into_path());
+        }
+    }
+    // PathBuf sorts part by part (folder names, then file name), same order every run.
+    pdfs.sort();
+    Ok(pdfs)
 }
 
 #[cfg(test)]
@@ -135,5 +174,79 @@ mod tests {
             serde_json::from_str::<PageRecord>(lines[0]).unwrap(),
             one[0]
         );
+    }
+
+    #[test]
+    fn list_pdfs_empty_folder() {
+        let dir = tempdir().unwrap();
+        let result = list_pdfs(dir.path()).unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn list_pdfs_missing_folder() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("no-such-dir");
+        let err = list_pdfs(&missing).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn list_pdfs_path_is_file() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("test.pdf");
+        fs::File::create(&file).unwrap();
+        let err = list_pdfs(&file).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory);
+    }
+
+    #[test]
+    fn list_pdfs_finds_all_cases() {
+        let dir = tempdir().unwrap();
+        fs::File::create(dir.path().join("lower.pdf")).unwrap();
+        fs::File::create(dir.path().join("upper.PDF")).unwrap();
+        fs::File::create(dir.path().join("mixed.Pdf")).unwrap();
+        let pdfs = list_pdfs(dir.path()).unwrap();
+        assert_eq!(pdfs.len(), 3);
+    }
+
+    #[test]
+    fn list_pdfs_excludes_non_pdf() {
+        let dir = tempdir().unwrap();
+        fs::File::create(dir.path().join("notes.txt")).unwrap();
+        fs::File::create(dir.path().join("readme")).unwrap();
+        fs::File::create(dir.path().join("archive.pdf.bak")).unwrap();
+        let pdfs = list_pdfs(dir.path()).unwrap();
+        assert!(pdfs.is_empty());
+    }
+
+    #[test]
+    fn list_pdfs_excludes_folder_named_pdf() {
+        let dir = tempdir().unwrap();
+        let sub = dir.path().join("folder.pdf");
+        fs::create_dir(&sub).unwrap();
+        fs::File::create(sub.join("inner.pdf")).unwrap();
+        let pdfs = list_pdfs(dir.path()).unwrap();
+        assert_eq!(pdfs.len(), 1);
+        assert_eq!(pdfs[0].file_name().unwrap(), "inner.pdf");
+    }
+
+    #[test]
+    fn list_pdfs_finds_nested() {
+        let dir = tempdir().unwrap();
+        let deep = dir.path().join("a").join("b").join("c");
+        fs::create_dir_all(&deep).unwrap();
+        fs::File::create(deep.join("deep.pdf")).unwrap();
+        let pdfs = list_pdfs(dir.path()).unwrap();
+        assert_eq!(pdfs.len(), 1);
+        assert_eq!(pdfs[0].file_name().unwrap(), "deep.pdf");
+    }
+
+    #[test]
+    fn list_pdfs_empty_file_still_listed() {
+        let dir = tempdir().unwrap();
+        fs::File::create(dir.path().join("empty.pdf")).unwrap();
+        let pdfs = list_pdfs(dir.path()).unwrap();
+        assert_eq!(pdfs.len(), 1);
     }
 }
