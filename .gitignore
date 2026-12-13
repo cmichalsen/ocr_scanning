@@ -1,0 +1,9 @@
+# Rust build output
+/target/
+
+# PDFs are never committed (samples live outside the repo)
+*.pdf
+
+# Run outputs (example reports can still be added on purpose with git add -f)
+/out/
+/reports/
