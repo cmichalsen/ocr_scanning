@@ -176,77 +176,88 @@ mod tests {
         );
     }
 
+    fn touch(path: &Path) {
+        fs::write(path, b"").unwrap();
+    }
+
     #[test]
-    fn list_pdfs_empty_folder() {
+    fn lists_pdfs_sorted_and_skips_other_files() {
         let dir = tempdir().unwrap();
+        touch(&dir.path().join("b.pdf"));
+        touch(&dir.path().join("a.pdf"));
+        touch(&dir.path().join("notes.txt"));
+        touch(&dir.path().join("readme"));
+        touch(&dir.path().join("archive.pdf.bak"));
+
         let result = list_pdfs(dir.path()).unwrap();
-        assert!(result.is_empty());
+        assert_eq!(
+            result,
+            vec![dir.path().join("a.pdf"), dir.path().join("b.pdf")]
+        );
     }
 
     #[test]
-    fn list_pdfs_missing_folder() {
+    fn extension_is_case_insensitive() {
         let dir = tempdir().unwrap();
-        let missing = dir.path().join("no-such-dir");
-        let err = list_pdfs(&missing).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        touch(&dir.path().join("upper.PDF"));
+        touch(&dir.path().join("mixed.Pdf"));
+
+        let result = list_pdfs(dir.path()).unwrap();
+        assert_eq!(
+            result,
+            vec![dir.path().join("mixed.Pdf"), dir.path().join("upper.PDF")]
+        );
     }
 
     #[test]
-    fn list_pdfs_path_is_file() {
+    fn finds_pdfs_in_subfolders() {
         let dir = tempdir().unwrap();
-        let file = dir.path().join("test.pdf");
-        fs::File::create(&file).unwrap();
-        let err = list_pdfs(&file).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory);
+        fs::create_dir_all(dir.path().join("sub").join("inner")).unwrap();
+        touch(&dir.path().join("sub").join("inner").join("deep.pdf"));
+        touch(&dir.path().join("top.pdf"));
+
+        let result = list_pdfs(dir.path()).unwrap();
+        assert_eq!(
+            result,
+            vec![
+                dir.path().join("sub").join("inner").join("deep.pdf"),
+                dir.path().join("top.pdf"),
+            ]
+        );
     }
 
     #[test]
-    fn list_pdfs_finds_all_cases() {
+    fn skips_folder_named_like_pdf() {
         let dir = tempdir().unwrap();
-        fs::File::create(dir.path().join("lower.pdf")).unwrap();
-        fs::File::create(dir.path().join("upper.PDF")).unwrap();
-        fs::File::create(dir.path().join("mixed.Pdf")).unwrap();
-        let pdfs = list_pdfs(dir.path()).unwrap();
-        assert_eq!(pdfs.len(), 3);
+        fs::create_dir(dir.path().join("folder.pdf")).unwrap();
+        touch(&dir.path().join("folder.pdf").join("inside.pdf"));
+
+        let result = list_pdfs(dir.path()).unwrap();
+        assert_eq!(
+            result,
+            vec![dir.path().join("folder.pdf").join("inside.pdf")]
+        );
     }
 
     #[test]
-    fn list_pdfs_excludes_non_pdf() {
+    fn empty_folder_returns_empty_list() {
         let dir = tempdir().unwrap();
-        fs::File::create(dir.path().join("notes.txt")).unwrap();
-        fs::File::create(dir.path().join("readme")).unwrap();
-        fs::File::create(dir.path().join("archive.pdf.bak")).unwrap();
-        let pdfs = list_pdfs(dir.path()).unwrap();
-        assert!(pdfs.is_empty());
+        assert!(list_pdfs(dir.path()).unwrap().is_empty());
     }
 
     #[test]
-    fn list_pdfs_excludes_folder_named_pdf() {
+    fn missing_folder_returns_not_found() {
         let dir = tempdir().unwrap();
-        let sub = dir.path().join("folder.pdf");
-        fs::create_dir(&sub).unwrap();
-        fs::File::create(sub.join("inner.pdf")).unwrap();
-        let pdfs = list_pdfs(dir.path()).unwrap();
-        assert_eq!(pdfs.len(), 1);
-        assert_eq!(pdfs[0].file_name().unwrap(), "inner.pdf");
+        let result = list_pdfs(&dir.path().join("missing"));
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
     }
 
     #[test]
-    fn list_pdfs_finds_nested() {
+    fn file_instead_of_folder_returns_error() {
         let dir = tempdir().unwrap();
-        let deep = dir.path().join("a").join("b").join("c");
-        fs::create_dir_all(&deep).unwrap();
-        fs::File::create(deep.join("deep.pdf")).unwrap();
-        let pdfs = list_pdfs(dir.path()).unwrap();
-        assert_eq!(pdfs.len(), 1);
-        assert_eq!(pdfs[0].file_name().unwrap(), "deep.pdf");
-    }
-
-    #[test]
-    fn list_pdfs_empty_file_still_listed() {
-        let dir = tempdir().unwrap();
-        fs::File::create(dir.path().join("empty.pdf")).unwrap();
-        let pdfs = list_pdfs(dir.path()).unwrap();
-        assert_eq!(pdfs.len(), 1);
+        touch(&dir.path().join("single.pdf"));
+        let result = list_pdfs(&dir.path().join("single.pdf"));
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::NotADirectory);
     }
 }
