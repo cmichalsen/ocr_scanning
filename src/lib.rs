@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
+use lopdf::{Dictionary, Document};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
@@ -84,6 +85,68 @@ pub fn list_pdfs(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
     // PathBuf sorts part by part (folder names, then file name), same order every run.
     pdfs.sort();
     Ok(pdfs)
+}
+
+/// The Producer and Creator entries from a PDF's Info dictionary.
+/// Scanners and scan software often put their name here, which helps triage.
+// Default gives a value with both fields None, used when the PDF has no Info dictionary.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PdfMetadata {
+    /// The program that wrote the PDF file (the `/Producer` entry), if present.
+    pub producer: Option<String>,
+    /// The program that made the original document (the `/Creator` entry), if present.
+    pub creator: Option<String>,
+}
+
+/// Opens the PDF at `path` and reads its Producer and Creator metadata.
+/// A missing Info dictionary or missing entries give `None`, not an error.
+/// Returns an error if the file can't be read or is not a valid PDF.
+pub fn read_metadata(path: &Path) -> Result<PdfMetadata, lopdf::Error> {
+    // ? returns lopdf's error as is. A missing file or a broken PDF ends up here.
+    let doc = Document::load(path)?;
+    // `Info` is usually a reference such as `5 0 R`. `dereference` follows the reference to the
+    // real object, and gives back a direct object unchanged.
+    // let-else runs the `else` block when the pattern doesn't match, so a missing Info dictionary,
+    // or one that isn't a dictionary, means "no metadata". That is not an error.
+    let Ok(info) = doc
+        .trailer
+        .get(b"Info")
+        .and_then(|obj| doc.dereference(obj))
+        .and_then(|(_, obj)| obj.as_dict())
+    else {
+        return Ok(PdfMetadata::default());
+    };
+    Ok(PdfMetadata {
+        producer: info_text(&doc, info, b"Producer"),
+        creator: info_text(&doc, info, b"Creator"),
+    })
+}
+
+fn info_text(doc: &Document, info: &Dictionary, key: &[u8]) -> Option<String> {
+    // .ok()? turns the Result into an Option, and ? on an Option returns None early. A missing key,
+    // or a reference that can't be followed, gives None.
+    let (_, value) = info.get(key).and_then(|obj| doc.dereference(obj)).ok()?;
+    // as_str only succeeds for PDF string objects. A name like /Scanner or a number gives None.
+    let bytes = value.as_str().ok()?;
+    // PDF text strings that start with the bytes FE FF are UTF-16 big-endian. Otherwise the bytes
+    // are PDFDocEncoding, and we read each byte as a Latin-1 character, which is close enough for
+    // names.
+    let text = if let Some(utf16) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        // as_chunks::<2>() splits the slice into [u8; 2] pairs plus any leftover byte. It is newer
+        // than chunks_exact(2) (Rust 1.88), and clippy prefers it. A leftover odd byte is ignored.
+        let (pairs, _odd_byte) = utf16.as_chunks::<2>();
+        let units: Vec<u16> = pairs.iter().map(|&pair| u16::from_be_bytes(pair)).collect();
+        // from_utf16_lossy: invalid UTF-16 becomes the replacement character \u{FFFD} instead of
+        // an error.
+        String::from_utf16_lossy(&units)
+    } else {
+        bytes.iter().map(|&byte| char::from(byte)).collect()
+    };
+    // Scan software often pads with spaces or a trailing NUL byte, so we trim both. An empty
+    // result gives None.
+    let trimmed = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+    // bool::then gives Some(...) when the condition is true and None otherwise.
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 #[cfg(test)]
