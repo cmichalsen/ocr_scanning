@@ -102,7 +102,7 @@ pub struct PdfMetadata {
 /// A missing Info dictionary or missing entries give `None`, not an error.
 /// Returns an error if the file can't be read or is not a valid PDF.
 pub fn read_metadata(path: &Path) -> Result<PdfMetadata, lopdf::Error> {
-    // ? returns lopdf's error as is. A missing file or a broken PDF ends up here.
+    // lopdf's error is returned as is; a missing file or broken PDF ends up here.
     let doc = Document::load(path)?;
     // `Info` is usually a reference such as `5 0 R`. `dereference` follows the reference to the
     // real object, and gives back a direct object unchanged.
@@ -123,29 +123,30 @@ pub fn read_metadata(path: &Path) -> Result<PdfMetadata, lopdf::Error> {
 }
 
 fn info_text(doc: &Document, info: &Dictionary, key: &[u8]) -> Option<String> {
-    // .ok()? turns the Result into an Option, and ? on an Option returns None early. A missing key,
-    // or a reference that can't be followed, gives None.
+    // `.ok()?` turns the `Result` into an `Option`, and `?` on an `Option` returns `None` early.
+    // A missing key, or a reference that can't be followed, gives `None`.
     let (_, value) = info.get(key).and_then(|obj| doc.dereference(obj)).ok()?;
-    // as_str only succeeds for PDF string objects. A name like /Scanner or a number gives None.
+    // `as_str` only succeeds for PDF string objects. A name like `/Scanner` or a number gives `None`.
     let bytes = value.as_str().ok()?;
-    // PDF text strings that start with the bytes FE FF are UTF-16 big-endian. Otherwise the bytes
+    // PDF text strings that start with the bytes `FE FF` are UTF-16 big-endian. Otherwise the bytes
     // are PDFDocEncoding, and we read each byte as a Latin-1 character, which is close enough for
     // names.
     let text = if let Some(utf16) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        // as_chunks::<2>() splits the slice into [u8; 2] pairs plus any leftover byte. It is newer
-        // than chunks_exact(2) (Rust 1.88), and clippy prefers it. A leftover odd byte is ignored.
+        // `as_chunks::<2>()` splits the slice into `[u8; 2]` pairs plus any leftover byte. It is
+        // newer than `chunks_exact(2)` (Rust 1.88), and clippy prefers it. A leftover odd byte is
+        // ignored.
         let (pairs, _odd_byte) = utf16.as_chunks::<2>();
         let units: Vec<u16> = pairs.iter().map(|&pair| u16::from_be_bytes(pair)).collect();
-        // from_utf16_lossy: invalid UTF-16 becomes the replacement character \u{FFFD} instead of
-        // an error.
+        // `from_utf16_lossy`: invalid UTF-16 becomes the replacement character `\u{FFFD}` instead
+        // of an error.
         String::from_utf16_lossy(&units)
     } else {
         bytes.iter().map(|&byte| char::from(byte)).collect()
     };
     // Scan software often pads with spaces or a trailing NUL byte, so we trim both. An empty
-    // result gives None.
+    // result gives `None`.
     let trimmed = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
-    // bool::then gives Some(...) when the condition is true and None otherwise.
+    // `bool::then` gives `Some(...)` when the condition is true and `None` otherwise.
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
@@ -370,7 +371,7 @@ mod tests {
             read_metadata(&path).unwrap(),
             PdfMetadata {
                 producer: Some("Acme Scan 2.0".into()),
-                creator: Some("ScanStation".into()),
+                creator: Some("ScanStation".into())
             }
         );
     }
@@ -389,32 +390,34 @@ mod tests {
         let path = dir.path().join("partial.pdf");
         save_with_info(
             one_page_doc(),
-            dictionary! {
-                "Creator" => Object::string_literal("Word"),
-            },
+            dictionary! { "Creator" => Object::string_literal("Word") },
             &path,
         );
-        let meta = read_metadata(&path).unwrap();
-        assert_eq!(meta.producer, None);
-        assert_eq!(meta.creator, Some("Word".into()));
+        assert_eq!(
+            read_metadata(&path).unwrap(),
+            PdfMetadata {
+                producer: None,
+                creator: Some("Word".into())
+            }
+        );
     }
 
     #[test]
     fn decodes_utf16_text() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("utf16.pdf");
+        let producer = Object::String(
+            vec![
+                0xFE, 0xFF, 0x00, 0xC4, 0x00, 0x70, 0x00, 0x66, 0x00, 0x65, 0x00, 0x6C,
+            ],
+            StringFormat::Hexadecimal,
+        );
         save_with_info(
             one_page_doc(),
-            dictionary! {
-                "Producer" => Object::String(
-                    vec![0xFE, 0xFF, 0x00, 0xC4, 0x00, 0x70, 0x00, 0x66, 0x00, 0x65, 0x00, 0x6C],
-                    StringFormat::Hexadecimal,
-                ),
-            },
+            dictionary! { "Producer" => producer },
             &path,
         );
-        let meta = read_metadata(&path).unwrap();
-        assert_eq!(meta.producer, Some("Äpfel".into()));
+        assert_eq!(read_metadata(&path).unwrap().producer, Some("Äpfel".into()));
     }
 
     #[test]
@@ -423,13 +426,10 @@ mod tests {
         let path = dir.path().join("latin1.pdf");
         save_with_info(
             one_page_doc(),
-            dictionary! {
-                "Creator" => Object::String(b"Caf\xe9".to_vec(), StringFormat::Literal),
-            },
+            dictionary! { "Creator" => Object::String(b"Caf\xe9".to_vec(), StringFormat::Literal) },
             &path,
         );
-        let meta = read_metadata(&path).unwrap();
-        assert_eq!(meta.creator, Some("Café".into()));
+        assert_eq!(read_metadata(&path).unwrap().creator, Some("Café".into()));
     }
 
     #[test]
@@ -440,7 +440,7 @@ mod tests {
             one_page_doc(),
             dictionary! {
                 "Producer" => Object::String(b"  Scan Pro \0".to_vec(), StringFormat::Literal),
-                "Creator" => Object::string_literal("   "),
+                "Creator" => Object::String(b" \0 \0".to_vec(), StringFormat::Literal),
             },
             &path,
         );
@@ -457,10 +457,7 @@ mod tests {
         let producer_id = doc.add_object(Object::string_literal("Ref Producer"));
         save_with_info(
             doc,
-            dictionary! {
-                "Producer" => producer_id,
-                "Creator" => "Scanner",
-            },
+            dictionary! { "Producer" => producer_id, "Creator" => "Scanner" },
             &path,
         );
         let meta = read_metadata(&path).unwrap();
