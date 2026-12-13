@@ -1,6 +1,6 @@
 # pdf-triage
 
-This is block 1 of the OCR pipeline. It will sort PDF pages into buckets before OCR. Today it has the page record type, a JSON Lines writer, and a function that lists every PDF in a folder and its subfolders.
+This is block 1 of the OCR pipeline. It will sort PDF pages into buckets before OCR. Today it has the page record type, a JSON Lines writer, a function that lists every PDF in a folder and its subfolders, and a function that reads a PDF's Producer and Creator metadata.
 
 ## Requirements
 
@@ -32,3 +32,7 @@ Each row in the JSONL output is a `PageRecord` with eight fields:
 ## Listing PDFs
 
 `list_pdfs` finds files ending in `.pdf` in any letter case and searches all subfolders. It returns the results sorted by path and does not open the files. It returns an error if the folder is missing or is not a folder.
+
+## Reading metadata
+
+`read_metadata` opens a PDF and returns its Producer and Creator from the Info dictionary. Missing entries come back as `None` rather than as an error. It returns an error for a missing or broken file. PDFs are read with the `lopdf` crate, which is pure Rust and MIT licensed. MuPDF was not used because it is AGPL.
