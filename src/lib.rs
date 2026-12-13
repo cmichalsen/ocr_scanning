@@ -7,6 +7,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 /// One row of the JSONL output: everything known about a single page.
+// derive auto-generates debug printing, cloning, equality, and serde JSON support.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PageRecord {
     /// Path of the PDF, as given to the tool.
@@ -28,10 +29,13 @@ pub struct PageRecord {
 }
 
 /// Writes records as JSON Lines to the file at `path`, overwriting any existing file.
+// &[PageRecord] and &Path borrow without copying or taking ownership.
 pub fn write_jsonl(records: &[PageRecord], path: &Path) -> std::io::Result<()> {
     // File::create truncates an existing file or fails if the parent folder is missing.
+    // ? returns early from the function on Err.
     let file = File::create(path)?;
-    // BufWriter buffers writes for speed; flush() pushes them to disk before we return.
+    // BufWriter buffers writes in memory for speed.
+    // &mut writer lends mutable access so writer is not consumed on the first loop iteration.
     let mut writer = BufWriter::new(file);
     for record in records {
         // to_writer serialises the record as one JSON object; ? converts serde errors to io::Error.
@@ -39,7 +43,7 @@ pub fn write_jsonl(records: &[PageRecord], path: &Path) -> std::io::Result<()> {
         // Each line ends with a newline so the file is valid JSON Lines.
         writer.write_all(b"\n")?;
     }
-    // flush() ensures all buffered bytes reach the file; without it a write error could be lost.
+    // flush() pushes buffered bytes to the OS file; without it a write error could be lost.
     writer.flush()
 }
 
@@ -49,6 +53,19 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
+    fn sample_record(page: u32) -> PageRecord {
+        PageRecord {
+            file: format!("{}.pdf", page),
+            page,
+            doc_id: format!("doc{}", page),
+            block: "triage".into(),
+            engine: None,
+            seconds: page as f64,
+            error: None,
+            bucket: None,
+        }
+    }
+
     #[test]
     fn round_trip_two_records() {
         let dir = tempdir().unwrap();
@@ -56,30 +73,18 @@ mod tests {
 
         let records = vec![
             PageRecord {
-                file: "a.pdf".into(),
-                page: 1,
-                doc_id: "doc1".into(),
-                block: "triage".into(),
                 engine: Some("tesseract".into()),
-                seconds: 1.5,
-                error: Some("he said \"hi\"\nand left".into()),
+                error: Some("Ärger \"x\"\nline".into()),
                 bucket: Some("text".into()),
+                ..sample_record(1)
             },
-            PageRecord {
-                file: "b.pdf".into(),
-                page: 2,
-                doc_id: "doc2".into(),
-                block: "triage".into(),
-                engine: None,
-                seconds: 0.0,
-                error: None,
-                bucket: None,
-            },
+            sample_record(2),
         ];
 
         write_jsonl(&records, &path).unwrap();
 
         let content = fs::read_to_string(&path).unwrap();
+        assert!(content.ends_with('\n'));
         let lines: Vec<&str> = content.lines().collect();
         assert_eq!(lines.len(), 2);
 
@@ -105,7 +110,7 @@ mod tests {
     #[test]
     fn missing_folder_returns_error() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("missing/out.jsonl");
+        let path = dir.path().join("missing").join("out.jsonl");
 
         let result = write_jsonl(&[], &path);
         assert!(result.is_err());
@@ -117,43 +122,18 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("out.jsonl");
 
-        let two = vec![
-            PageRecord {
-                file: "a.pdf".into(),
-                page: 1,
-                doc_id: "d1".into(),
-                block: "triage".into(),
-                engine: None,
-                seconds: 1.0,
-                error: None,
-                bucket: None,
-            },
-            PageRecord {
-                file: "b.pdf".into(),
-                page: 2,
-                doc_id: "d2".into(),
-                block: "triage".into(),
-                engine: None,
-                seconds: 2.0,
-                error: None,
-                bucket: None,
-            },
-        ];
+        let two = vec![sample_record(1), sample_record(2)];
         write_jsonl(&two, &path).unwrap();
 
-        let one = vec![PageRecord {
-            file: "c.pdf".into(),
-            page: 3,
-            doc_id: "d3".into(),
-            block: "triage".into(),
-            engine: None,
-            seconds: 3.0,
-            error: None,
-            bucket: None,
-        }];
+        let one = vec![sample_record(3)];
         write_jsonl(&one, &path).unwrap();
 
         let content = fs::read_to_string(&path).unwrap();
-        assert_eq!(content.lines().count(), 1);
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<PageRecord>(lines[0]).unwrap(),
+            one[0]
+        );
     }
 }
