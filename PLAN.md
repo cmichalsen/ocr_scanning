@@ -1,98 +1,97 @@
-# PLAN: Block 1 (Triage), PR 1: page record and JSON Lines writer
+# PLAN: Block 1 (Triage), PR 2: list PDFs in a folder
 
-Branch: `triage/01-page-record-jsonl`. This plan covers this PR only. Later PRs get their own section.
+Branch: `triage/02-list-pdfs-in-a-folder`. This plan covers this PR only. Later PRs get their own section.
 
 ## Shared contract
 
-- Rust, edition 2024, one Cargo package named `pdf-triage` at the repo root.
-- The package has two crates:
-  - `src/lib.rs`: the library (crate name `pdf_triage`). All real code and its unit tests live here.
-  - `src/main.rs`: the binary. For now it only prints one line.
-  - Why two crates: in a binary-only crate, a function that `main` never calls is "dead code", and
-    `cargo clippy -- -D warnings` fails on it. Public items in a library are not dead code.
-- Dependencies (exact lines for `Cargo.toml`):
-  - `[dependencies]` `serde = { version = "1", features = ["derive"] }`, `serde_json = "1"`
-  - `[dev-dependencies]` `tempfile = "3"`
-  - Nothing else.
-- Quality gate (run by the harness, not by the coder): `cargo fmt --check`,
-  `cargo clippy --all-targets -- -D warnings`, `cargo test`.
-- Size: under about 100 changed lines of Rust (`src/`), not counting `Cargo.lock`.
-- Style: a `///` doc comment on the struct, on each field, and on the function. A short `//` comment
-  wherever Rust does something a beginner might not expect (`?`, `&`, derive macros, `BufWriter`
-  and `flush`). Plain names. No `unwrap()` or `expect()` outside tests.
+- Rust, edition 2024, one Cargo package named `pdf-triage` at the repo root. These already exist from PR 1. Do not change them:
+  - `src/lib.rs`: the library (crate name `pdf_triage`). It has `PageRecord`, `write_jsonl` and a `#[cfg(test)] mod tests` block at the bottom.
+  - `src/main.rs`: the binary. It prints one line. **Do not touch `main.rs` in this PR.** The scan command comes in PR 8.
+- Dependencies. Add exactly one line under `[dependencies]` in `Cargo.toml`, below `serde_json = "1"`:
+  ```toml
+  walkdir = "2"
+  ```
+  - `walkdir` walks a folder tree, including subfolders. Its license is MIT or Unlicense (permissive), and it is pure Rust. It also turns its errors into `std::io::Error` for us.
+  - Keep the existing dependencies as they are: `serde`, `serde_json` and dev-dependency `tempfile = "3"`. Add nothing else.
+  - `Cargo.lock` will change. That is expected and doesn't count toward the size.
+- Quality gate (the harness runs it, not the coder): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
+- Size: under about 100 changed lines of Rust in `src/`. Expect about 25 for the function and about 70 for the tests.
+- Style: put a `///` doc comment on the new public function. Add a short `//` comment wherever Rust does something a beginner might not expect: `?` turning a `walkdir::Error` into an `io::Error`, `is_some_and`, `eq_ignore_ascii_case`, `into_path`, and sorting a `Vec<PathBuf>`. Use plain names. No `unwrap()` or `expect()` outside tests.
+- No PDF files are committed. Tests create empty files with a `.pdf` name inside a `tempfile::tempdir()`. This function only looks at names, never at file contents.
 
-## Milestone 1: project setup and PageRecord
+## Milestone 1: list_pdfs
 
-Files: `Cargo.toml`, `src/lib.rs`, `src/main.rs`.
+File: `src/lib.rs`. Put the function below `write_jsonl` and above `#[cfg(test)] mod tests`.
 
-`Cargo.toml`: `[package]` with `name = "pdf-triage"`, `version = "0.1.0"`, `edition = "2024"`,
-`description = "Sort PDF pages into buckets before OCR"`, plus the dependencies above.
-
-`src/lib.rs`: a module doc comment (`//!`) of one or two lines, then:
+Add these imports at the top. Merge them with the existing `use` lines; don't duplicate them:
 
 ```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PageRecord {
-    pub file: String,           // path of the PDF, as given to the tool
-    pub page: u32,              // page number, starting at 1
-    pub doc_id: String,         // stable id of the document (filled in by later PRs)
-    pub block: String,          // which pipeline block wrote the row, "triage" here
-    pub engine: Option<String>, // OCR or text engine used, None when no engine ran
-    pub seconds: f64,           // time spent on this page
-    pub error: Option<String>,  // error message, None when the page was fine
-    pub bucket: Option<String>, // triage bucket, None until a later PR decides it
+use std::io::{BufWriter, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+use walkdir::WalkDir;
+```
+
+Exact signature:
+
+```rust
+/// Lists every PDF file in `folder` and all its subfolders, sorted by path.
+/// A file counts as a PDF when its extension is `pdf` in any letter case.
+/// Returns an error if `folder` does not exist, is not a folder, or cannot be read.
+pub fn list_pdfs(folder: &Path) -> std::io::Result<Vec<PathBuf>>
+```
+
+Behaviour, in this order:
+
+1. `let metadata = std::fs::metadata(folder)?;`. A missing folder returns its `Err` here, with kind `ErrorKind::NotFound`.
+2. If `!metadata.is_dir()`, return
+   `Err(std::io::Error::new(ErrorKind::NotADirectory, format!("not a folder: {}", folder.display())))`.
+   Comment: walkdir would otherwise treat a single file as the whole "tree".
+3. Create `let mut pdfs = Vec::new();`, then loop `for entry in WalkDir::new(folder)`:
+   - `let entry = entry?;`. Comment: walkdir yields a `Result` for each entry, and `?` converts `walkdir::Error` into `std::io::Error` on its own. Any read error (for example, a subfolder you aren't allowed to read) stops the walk and is returned as `Err`.
+   - Skip anything where `!entry.file_type().is_file()`. That covers folders, the root itself and symlinks. walkdir does not follow symlinks by default; leave that default alone.
+   - Keep the entry only if
+     `entry.path().extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))`.
+     Comments: `extension()` gives `None` for names like `readme` or `.pdf`; `to_str()` gives `None` for names that are not valid Unicode, and those are skipped; `is_some_and` is false for `None`.
+   - For kept entries, `pdfs.push(entry.into_path());`. Comment: `into_path` gives up the entry and hands back its owned `PathBuf` without copying. The path starts with `folder`, for example `folder.join("sub").join("a.pdf")`.
+4. `pdfs.sort();`, then return `Ok(pdfs)`. Comment: `PathBuf` sorts part by part (folder names, then file name), so the order is the same on every run.
+
+Edge cases:
+
+1. Empty folder: returns `Ok` with an empty `Vec`.
+2. Missing folder: `Err` with kind `NotFound`, and no panic.
+3. Path is a file, even a `.pdf` file: `Err` with kind `NotADirectory`.
+4. `upper.PDF` and `mixed.Pdf` are included.
+5. `notes.txt`, `readme` (no extension) and `archive.pdf.bak` are excluded.
+6. A **folder** named `folder.pdf` is excluded, but PDF files inside it are included.
+7. PDFs in nested subfolders, any depth, are included.
+8. File contents are never opened, so an empty or broken `.pdf` is still listed. Broken files become error rows in PR 7.
+
+## Milestone 2: unit tests
+
+File: `src/lib.rs`, inside the existing `#[cfg(test)] mod tests` block, below the existing tests. `use super::*;`, `std::fs` and `tempfile::tempdir` are already imported there. `ErrorKind` comes in through `use super::*;` only if it is imported at the top of `lib.rs`; it is, after Milestone 1.
+
+Add one small helper in the tests module:
+
+```rust
+fn touch(path: &Path) {
+    fs::write(path, b"").unwrap();
 }
 ```
 
-Fields keep exactly this order and these names (they are the shared JSON format for every block).
-`None` is written as JSON `null`; do not add `skip_serializing_if`.
+Tests. Each one makes `let dir = tempdir().unwrap();` and builds the expected paths with `dir.path().join(...)`. Use distinct file names in every test, because Windows treats `a.pdf` and `A.PDF` as the same file.
 
-`src/main.rs`: `fn main()` prints exactly `pdf-triage: nothing to do yet (PDF reading comes in a later PR)`.
+1. `lists_pdfs_sorted_and_skips_other_files`: create `b.pdf`, `a.pdf`, `notes.txt`, `readme` and `archive.pdf.bak`. Assert that `list_pdfs(dir.path()).unwrap()` equals `vec![dir.path().join("a.pdf"), dir.path().join("b.pdf")]`. That checks both the sort order and the filtering.
+2. `extension_is_case_insensitive`: create `upper.PDF` and `mixed.Pdf`. Assert the result equals `vec![dir.path().join("mixed.Pdf"), dir.path().join("upper.PDF")]`.
+3. `finds_pdfs_in_subfolders`: create the folder `sub/inner` with `fs::create_dir_all`, then the files `sub/inner/deep.pdf` and `top.pdf`. Assert the result equals `vec![dir.path().join("sub").join("inner").join("deep.pdf"), dir.path().join("top.pdf")]`. `"sub"` sorts before `"top.pdf"`.
+4. `skips_folder_named_like_pdf`: create the folder `folder.pdf` with `fs::create_dir`, then the file `folder.pdf/inside.pdf`. Assert the result equals `vec![dir.path().join("folder.pdf").join("inside.pdf")]`, so the folder itself is not listed.
+5. `empty_folder_returns_empty_list`: on the empty temp dir, assert `list_pdfs(dir.path()).unwrap().is_empty()`.
+6. `missing_folder_returns_not_found`: call `list_pdfs(&dir.path().join("missing"))`. Assert `result.is_err()` and `result.unwrap_err().kind() == ErrorKind::NotFound`.
+7. `file_instead_of_folder_returns_error`: create `single.pdf`, call `list_pdfs(&dir.path().join("single.pdf"))`, and assert the error kind is `ErrorKind::NotADirectory`.
 
-## Milestone 2: write_jsonl
+## Milestone 3: README
 
-File: `src/lib.rs` (add below the struct).
+File: `README.md`. Make two small changes in plain words:
 
-```rust
-pub fn write_jsonl(records: &[PageRecord], path: &Path) -> std::io::Result<()>
-```
-
-- Creates the file at `path`, or truncates it if it exists.
-- Writes each record as one JSON object on its own line (JSON Lines), in the order given,
-  each line ending with `\n`. No pretty printing, no trailing extra blank line.
-- Uses `std::io::BufWriter` around the file and calls `flush()` before returning, so a write
-  error is returned instead of being lost when the writer is dropped.
-- Uses `serde_json::to_writer`. Errors use the `?` operator; `serde_json::Error` converts into
-  `std::io::Error` on its own.
-- Does not create missing folders: a path inside a missing folder returns the `Err` from
-  `File::create`.
-
-Edge cases:
-1. Empty slice: the file is created and is empty (0 bytes).
-2. Parent folder missing: returns `Err`, no panic, no folder is created.
-3. Existing file: it is overwritten, not appended to.
-4. Text with quotes, newlines or non-ASCII (e.g. `"Ärger \"x\"\nline"`) stays on one line
-   and reads back unchanged.
-
-## Milestone 3: unit tests
-
-File: `src/lib.rs`, in a `#[cfg(test)] mod tests` block at the bottom, using `tempfile::tempdir()`.
-
-1. `round_trip_two_records`: write two records (one with all `Option`s `Some`, one with all `None`,
-   and one string containing a quote, a newline and a non-ASCII letter), read the file back,
-   check it has exactly 2 lines, parse each line with `serde_json::from_str::<PageRecord>`, and
-   assert the parsed records equal the originals.
-2. `empty_list_writes_empty_file`: write `&[]`, assert the file exists and its length is 0.
-3. `missing_folder_returns_error`: path `dir/missing/out.jsonl` where `missing` does not exist;
-   assert the result `is_err()` and that `missing` was not created.
-4. `overwrites_existing_file`: write two records, then one record to the same path, assert the
-   file has exactly 1 line.
-
-## Milestone 4: README
-
-File: `README.md`. Short, plain words:
-- What it does (two sentences: this is block 1 of the OCR pipeline; it will sort PDF pages into
-  buckets before OCR; today it only has the page record type and a JSON Lines writer).
-- What you need: Rust (rustup) to build. Docker comes in a later PR.
-- Build: `cargo build`. Run: `cargo run`. Tests: `cargo test`.
-- The page record: a small table of the 8 fields, their types and meaning.
+- Replace the last sentence of the first paragraph with: `Today it has the page record type, a JSON Lines writer, and a function that lists every PDF in a folder and its subfolders.`
+- Add a short section `## Listing PDFs` after the page record table. In two or three sentences, say that `list_pdfs` finds files ending in `.pdf` in any letter case, searches subfolders, returns them sorted, and does not open the files. Add that it returns an error if the folder is missing or is not a folder.
