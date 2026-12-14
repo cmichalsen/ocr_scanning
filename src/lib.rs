@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
+use lopdf::{Dictionary, Document};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
@@ -86,9 +87,60 @@ pub fn list_pdfs(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(pdfs)
 }
 
+/// The Producer and Creator entries from a PDF's Info dictionary.
+/// Scanners and scan software often put their name here, which helps triage.
+// Default gives a value with both fields None, used when the PDF has no Info dictionary.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PdfMetadata {
+    /// The program that wrote the PDF file (the `/Producer` entry), if present.
+    pub producer: Option<String>,
+    /// The program that made the original document (the `/Creator` entry), if present.
+    pub creator: Option<String>,
+}
+
+/// Opens the PDF at `path` and reads its Producer and Creator metadata.
+/// A missing Info dictionary or missing entries give `None`, not an error.
+/// Returns an error if the file can't be read or is not a valid PDF.
+pub fn read_metadata(path: &Path) -> Result<PdfMetadata, lopdf::Error> {
+    // lopdf's error is returned as is; a missing file or broken PDF ends up here.
+    let doc = Document::load(path)?;
+    // `Info` is usually a reference such as `5 0 R`. `dereference` follows the reference to the
+    // real object, and gives back a direct object unchanged.
+    // let-else runs the `else` block when the pattern doesn't match, so a missing Info dictionary,
+    // or one that isn't a dictionary, means "no metadata". That is not an error.
+    let Ok(info) = doc
+        .trailer
+        .get(b"Info")
+        .and_then(|obj| doc.dereference(obj))
+        .and_then(|(_, obj)| obj.as_dict())
+    else {
+        return Ok(PdfMetadata::default());
+    };
+    Ok(PdfMetadata {
+        producer: info_text(&doc, info, b"Producer"),
+        creator: info_text(&doc, info, b"Creator"),
+    })
+}
+
+fn info_text(doc: &Document, info: &Dictionary, key: &[u8]) -> Option<String> {
+    // `.ok()?` turns the `Result` into an `Option`, and `?` on an `Option` returns `None` early.
+    // A missing key, or a reference that can't be followed, gives `None`.
+    let (_, value) = info.get(key).and_then(|obj| doc.dereference(obj)).ok()?;
+    // decode_text_string handles UTF-16BE with an FE FF start, UTF-8 with a BOM, and PDFDocEncoding.
+    // It returns a Result, and .ok()? turns any failure, including a value that isn't a PDF string
+    // such as the name /Scanner, into None.
+    let text = lopdf::decode_text_string(value).ok()?;
+    // decode_text_string can leave a UTF-8 byte-order mark as a leading U+FEFF, and is_whitespace
+    // does not count U+FEFF as whitespace, so we trim it explicitly along with spaces and NUL.
+    let trimmed = text.trim_matches(|c: char| c.is_whitespace() || c == '\0' || c == '\u{FEFF}');
+    // `bool::then` gives `Some(...)` when the condition is true and `None` otherwise.
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lopdf::{Object, StringFormat, dictionary};
     use std::fs;
     use tempfile::tempdir;
 
@@ -259,5 +311,173 @@ mod tests {
         touch(&dir.path().join("single.pdf"));
         let result = list_pdfs(&dir.path().join("single.pdf"));
         assert_eq!(result.unwrap_err().kind(), ErrorKind::NotADirectory);
+    }
+
+    /// Builds a minimal valid one-page PDF in memory, with no Info dictionary yet.
+    fn one_page_doc() -> Document {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+        doc
+    }
+
+    /// Adds `info` as an indirect Info dictionary and saves the PDF to `path`.
+    fn save_with_info(mut doc: Document, info: Dictionary, path: &Path) {
+        let info_id = doc.add_object(info);
+        doc.trailer.set("Info", info_id);
+        doc.save(path).unwrap();
+    }
+
+    #[test]
+    fn reads_producer_and_creator() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("both.pdf");
+        save_with_info(
+            one_page_doc(),
+            dictionary! {
+                "Producer" => Object::string_literal("Acme Scan 2.0"),
+                "Creator" => Object::string_literal("ScanStation"),
+            },
+            &path,
+        );
+        assert_eq!(
+            read_metadata(&path).unwrap(),
+            PdfMetadata {
+                producer: Some("Acme Scan 2.0".into()),
+                creator: Some("ScanStation".into())
+            }
+        );
+    }
+
+    #[test]
+    fn missing_info_gives_none() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("no_info.pdf");
+        one_page_doc().save(&path).unwrap();
+        assert_eq!(read_metadata(&path).unwrap(), PdfMetadata::default());
+    }
+
+    #[test]
+    fn missing_one_entry_gives_none_for_it() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("partial.pdf");
+        save_with_info(
+            one_page_doc(),
+            dictionary! { "Creator" => Object::string_literal("Word") },
+            &path,
+        );
+        assert_eq!(
+            read_metadata(&path).unwrap(),
+            PdfMetadata {
+                producer: None,
+                creator: Some("Word".into())
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_utf16_text() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("utf16.pdf");
+        let producer = Object::String(
+            vec![
+                0xFE, 0xFF, 0x00, 0xC4, 0x00, 0x70, 0x00, 0x66, 0x00, 0x65, 0x00, 0x6C,
+            ],
+            StringFormat::Hexadecimal,
+        );
+        save_with_info(
+            one_page_doc(),
+            dictionary! { "Producer" => producer },
+            &path,
+        );
+        assert_eq!(read_metadata(&path).unwrap().producer, Some("Äpfel".into()));
+    }
+
+    #[test]
+    fn decodes_single_byte_text() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("latin1.pdf");
+        save_with_info(
+            one_page_doc(),
+            dictionary! { "Creator" => Object::String(b"Caf\xe9".to_vec(), StringFormat::Literal) },
+            &path,
+        );
+        assert_eq!(read_metadata(&path).unwrap().creator, Some("Café".into()));
+    }
+
+    #[test]
+    fn trims_padding_and_blank_is_none() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("padded.pdf");
+        save_with_info(
+            one_page_doc(),
+            dictionary! {
+                "Producer" => Object::String(b"  Scan Pro \0".to_vec(), StringFormat::Literal),
+                "Creator" => Object::String(b" \0 \0".to_vec(), StringFormat::Literal),
+            },
+            &path,
+        );
+        let meta = read_metadata(&path).unwrap();
+        assert_eq!(meta.producer, Some("Scan Pro".into()));
+        assert!(meta.creator.is_none());
+    }
+
+    #[test]
+    fn non_string_value_is_none_and_reference_is_followed() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ref.pdf");
+        let mut doc = one_page_doc();
+        let producer_id = doc.add_object(Object::string_literal("Ref Producer"));
+        save_with_info(
+            doc,
+            dictionary! { "Producer" => producer_id, "Creator" => "Scanner" },
+            &path,
+        );
+        let meta = read_metadata(&path).unwrap();
+        assert_eq!(meta.producer, Some("Ref Producer".into()));
+        assert!(meta.creator.is_none());
+    }
+
+    #[test]
+    fn decodes_utf8_bom_text() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("utf8.pdf");
+        save_with_info(
+            one_page_doc(),
+            dictionary! {
+                "Producer" => Object::String(
+                    b"\xEF\xBB\xBFScan \xC3\x84".to_vec(),
+                    StringFormat::Literal,
+                ),
+            },
+            &path,
+        );
+        assert_eq!(
+            read_metadata(&path).unwrap().producer,
+            Some("Scan Ä".into())
+        );
+    }
+
+    #[test]
+    fn missing_or_broken_file_returns_error() {
+        let dir = tempdir().unwrap();
+        assert!(read_metadata(&dir.path().join("missing.pdf")).is_err());
+        let path = dir.path().join("broken.pdf");
+        fs::write(&path, b"this is not a pdf").unwrap();
+        assert!(read_metadata(&path).is_err());
     }
 }

@@ -8,6 +8,7 @@ description = "Sort PDF pages into buckets before OCR"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 walkdir = "2"
+lopdf = "0.38"
 
 [dev-dependencies]
 tempfile = "3"
