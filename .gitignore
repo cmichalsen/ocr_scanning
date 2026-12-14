@@ -7,3 +7,6 @@
 # Run outputs (example reports can still be added on purpose with git add -f)
 /out/
 /reports/
+
+# ...except the tiny generated test fixtures, which are checked in on purpose
+!tests/fixtures/*.pdf

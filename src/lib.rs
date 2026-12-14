@@ -342,6 +342,21 @@ mod tests {
         doc.save(path).unwrap();
     }
 
+    /// Path of a checked-in fixture file under tests/fixtures.
+    fn fixture(name: &str) -> PathBuf {
+        // CARGO_MANIFEST_DIR is fixed at compile time, so tests find the files from any folder.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join(name);
+        assert!(
+            path.is_file(),
+            "missing fixture {}; run `cargo run --example make_fixtures`",
+            path.display()
+        );
+        path
+    }
+
     #[test]
     fn reads_producer_and_creator() {
         let dir = tempdir().unwrap();
@@ -365,10 +380,18 @@ mod tests {
 
     #[test]
     fn missing_info_gives_none() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("no_info.pdf");
-        one_page_doc().save(&path).unwrap();
-        assert_eq!(read_metadata(&path).unwrap(), PdfMetadata::default());
+        assert_eq!(
+            read_metadata(&fixture("no_info.pdf")).unwrap(),
+            PdfMetadata::default()
+        );
+    }
+
+    #[test]
+    fn info_not_a_dictionary_gives_none() {
+        assert_eq!(
+            read_metadata(&fixture("info_not_dict.pdf")).unwrap(),
+            PdfMetadata::default()
+        );
     }
 
     #[test]
@@ -391,20 +414,13 @@ mod tests {
 
     #[test]
     fn decodes_utf16_text() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("utf16.pdf");
-        let producer = Object::String(
-            vec![
-                0xFE, 0xFF, 0x00, 0xC4, 0x00, 0x70, 0x00, 0x66, 0x00, 0x65, 0x00, 0x6C,
-            ],
-            StringFormat::Hexadecimal,
+        assert_eq!(
+            read_metadata(&fixture("producer_utf16.pdf")).unwrap(),
+            PdfMetadata {
+                producer: Some("Äpfel".into()),
+                creator: None
+            }
         );
-        save_with_info(
-            one_page_doc(),
-            dictionary! { "Producer" => producer },
-            &path,
-        );
-        assert_eq!(read_metadata(&path).unwrap().producer, Some("Äpfel".into()));
     }
 
     #[test]
@@ -454,21 +470,12 @@ mod tests {
 
     #[test]
     fn decodes_utf8_bom_text() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("utf8.pdf");
-        save_with_info(
-            one_page_doc(),
-            dictionary! {
-                "Producer" => Object::String(
-                    b"\xEF\xBB\xBFScan \xC3\x84".to_vec(),
-                    StringFormat::Literal,
-                ),
-            },
-            &path,
-        );
         assert_eq!(
-            read_metadata(&path).unwrap().producer,
-            Some("Scan Ä".into())
+            read_metadata(&fixture("producer_utf8_bom.pdf")).unwrap(),
+            PdfMetadata {
+                producer: Some("Scan Ä".into()),
+                creator: None
+            }
         );
     }
 

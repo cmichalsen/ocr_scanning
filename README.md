@@ -35,4 +35,4 @@ Each row in the JSONL output is a `PageRecord` with eight fields:
 
 ## Reading metadata
 
-`read_metadata` opens a PDF and returns its Producer and Creator from the Info dictionary. Missing entries come back as `None` rather than as an error. It returns an error for a missing or broken file. PDFs are read with the `lopdf` crate, which is pure Rust and MIT licensed. MuPDF was not used because it is AGPL.
+`read_metadata` opens a PDF and returns its Producer and Creator from the Info dictionary. Missing entries come back as `None` rather than as an error. It returns an error for a missing or broken file. PDFs are read with the `lopdf` crate, which is pure Rust and MIT licensed. MuPDF was not used because it is AGPL. Its tests use tiny generated PDFs in tests/fixtures/; see the README there, and rebuild them with cargo run --example make_fixtures.
